@@ -1,0 +1,137 @@
+#!/usr/bin/python3
+"""CLI & IPC controller for Antigravity Gemini Quota daemon."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import time
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from agy_quota.config import get_socket_path, load_config, save_config  # noqa: E402
+
+
+def send_ipc(command: str, timeout: float = 2.0) -> dict | None:
+    sock_path = get_socket_path()
+    if not sock_path.exists():
+        return None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(timeout)
+            client.connect(str(sock_path))
+            client.sendall((command.strip() + "\n").encode("utf-8"))
+            chunks: list[bytes] = []
+            while True:
+                buf = client.recv(4096)
+                if not buf:
+                    break
+                chunks.append(buf)
+                if b"\n" in buf:
+                    break
+            raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+            return json.loads(raw) if raw else {"ok": True}
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def ensure_daemon_started() -> bool:
+    resp = send_ipc("status", timeout=0.6)
+    if resp is not None:
+        return True
+
+    daemon_bin = ROOT_DIR / "bin" / "agy-quota-daemon"
+    env = os.environ.copy()
+    env.setdefault("DISPLAY", ":0")
+    python_bin = "/usr/bin/python3" if os.path.isfile("/usr/bin/python3") else sys.executable
+    subprocess.Popen(
+        [python_bin, str(daemon_bin)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=env,
+        start_new_session=True,
+    )
+
+    for _ in range(25):
+        time.sleep(0.1)
+        if send_ipc("status", timeout=0.5) is not None:
+            return True
+    return False
+
+
+def _manage_accounts(action: str, email: str = "") -> int:
+    cfg = load_config()
+    accounts: list[str] = [str(a).strip() for a in (cfg.get("accounts") or []) if str(a).strip()]
+
+    if action == "list-accounts":
+        print(json.dumps({"ok": True, "accounts": accounts}, indent=2, ensure_ascii=False))
+        return 0
+
+    email = email.strip()
+    if not email or "@" not in email:
+        print(
+            json.dumps({"ok": False, "error": "Masukkan alamat email yang valid."}, ensure_ascii=False),
+            file=sys.stderr,
+        )
+        return 1
+
+    lower_map = {a.lower(): a for a in accounts}
+    if action == "add-account":
+        if email.lower() not in lower_map:
+            accounts.append(email)
+    elif action == "remove-account":
+        accounts = [a for a in accounts if a.lower() != email.lower()]
+
+    cfg["accounts"] = accounts
+    save_config(cfg)
+    send_ipc("reload-config", timeout=1.0)
+    print(json.dumps({"ok": True, "accounts": accounts}, indent=2, ensure_ascii=False))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = argv if argv is not None else sys.argv[1:]
+    if args and args[0] in ("-h", "--help", "help"):
+        print(
+            "Penggunaan: agy-quota-ctl <perintah>\n\n"
+            "Perintah:\n"
+            "  toggle-popup            Buka/tutup popup detail kuota\n"
+            "  show-popup              Tampilkan popup detail kuota\n"
+            "  hide-popup              Sembunyikan popup detail kuota\n"
+            "  refresh                 Muat ulang kuota Gemini sekarang\n"
+            "  status                  Tampilkan status daemon dalam format JSON\n"
+            "  switch <email>          Beralih ke akun Google tujuan via Firefox\n"
+            "  cancel-switch           Batalkan proses switch akun yang berjalan\n"
+            "  add-account <email>     Tambahkan akun ke daftar switcher\n"
+            "  remove-account <email>  Hapus akun dari daftar switcher\n"
+            "  list-accounts           Lihat daftar akun yang terdaftar\n"
+            "  quit                    Hentikan proses daemon"
+        )
+        return 0
+
+    if args and args[0] in ("add-account", "remove-account", "list-accounts"):
+        return _manage_accounts(args[0], args[1] if len(args) > 1 else "")
+
+    cmd = " ".join(args).strip() or "toggle-popup"
+
+    if cmd != "quit":
+        ensure_daemon_started()
+
+    resp = send_ipc(cmd)
+    if resp is None:
+        print(json.dumps({"ok": False, "error": "Daemon tidak merespons."}), file=sys.stderr)
+        return 1
+
+    if args and args[0] == "status":
+        print(json.dumps(resp, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

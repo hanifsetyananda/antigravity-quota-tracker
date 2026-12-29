@@ -1,0 +1,13 @@
+[Unit]
+Description=Antigravity Gemini Quota Monitor Daemon (GTK3 + XFCE4 Panel)
+After=graphical-session.target
+
+[Service]
+Type=simple
+Environment=DISPLAY=:0
+ExecStart=/usr/bin/agy-quota-daemon
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

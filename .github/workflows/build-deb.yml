@@ -1,0 +1,107 @@
+name: Build Linux .deb
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-deb:
+    name: Build & Verify Debian Package (.deb)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve package version
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" == v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="$(python3 -c 'import pathlib, re; t = pathlib.Path("agy_quota/__init__.py").read_text(); print(re.search(r"__version__\s*=\s*\"([^\"]+)\"", t).group(1))')"
+          fi
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "Building version: ${VERSION}"
+
+      - name: Compile Python modules & run parser smoke tests
+        run: |
+          python3 -m py_compile \
+            install.py \
+            agy_quota/*.py \
+            bin/agy-quota-daemon \
+            bin/agy-quota-ctl \
+            bin/agy-quota-genmon
+          python3 - <<'PY'
+          import json
+          from agy_quota.parser import get_five_hour_percent, parse_gemini_usage
+
+          sample = json.dumps({
+              "command": {
+                  "data": {
+                      "groups": [
+                          {
+                              "name": "Gemini Models",
+                              "description": "Gemini group",
+                              "buckets": [
+                                  {"id": "gemini-5h", "window": "5h", "remaining_fraction": 1.0},
+                                  {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.42},
+                              ],
+                          },
+                          {
+                              "name": "Claude Models",
+                              "buckets": [
+                                  {"id": "claude-5h", "window": "5h", "remaining_fraction": 0.05},
+                              ],
+                          },
+                      ]
+                  }
+              }
+          })
+          parsed = parse_gemini_usage(sample)
+          assert parsed["five_hour_percent"] == 100, parsed
+          assert get_five_hour_percent(parsed) == 100, parsed
+          assert len(parsed["buckets"]) == 2, parsed
+          print("Parser smoke test passed: 5-Hour navbar quota =", get_five_hour_percent(parsed))
+          PY
+
+      - name: Build .deb package
+        run: |
+          chmod +x scripts/build_deb.sh
+          ./scripts/build_deb.sh "${{ steps.meta.outputs.version }}"
+          dpkg-deb --info dist/antigravity-quota-tracker_${{ steps.meta.outputs.version }}_all.deb
+          dpkg-deb --contents dist/antigravity-quota-tracker_${{ steps.meta.outputs.version }}_all.deb
+
+      - name: Test .deb installation via APT
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y "./dist/antigravity-quota-tracker_${{ steps.meta.outputs.version }}_all.deb"
+          /usr/bin/agy-quota-ctl --help
+          test -f /usr/lib/systemd/user/agy-quota.service
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: antigravity-quota-tracker-${{ steps.meta.outputs.version }}-deb
+          path: |
+            dist/antigravity-quota-tracker_${{ steps.meta.outputs.version }}_all.deb
+            dist/antigravity-quota-tracker_${{ steps.meta.outputs.version }}_all.deb.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub Release on version tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/antigravity-quota-tracker_${{ steps.meta.outputs.version }}_all.deb
+            dist/antigravity-quota-tracker_${{ steps.meta.outputs.version }}_all.deb.sha256
